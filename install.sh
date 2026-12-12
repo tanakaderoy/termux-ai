@@ -81,8 +81,15 @@ preflight() {
   local arch; arch="$(uname -m)"
   [ "$arch" = "aarch64" ] || die "unsupported CPU arch '$arch' (need aarch64 / arm64-v8a)"
   ok "Termux on $arch, Android $(getprop ro.build.version.release 2>/dev/null || echo '?'), $(getprop ro.product.model 2>/dev/null || echo 'unknown device')"
-  local free_mb; free_mb=$(df -m "$HOME" | awk 'NR==2{print $4}')
-  [ "${free_mb:-0}" -ge 1500 ] || warn "only ${free_mb} MB free in \$HOME; Claude Code alone needs ~700 MB during install"
+  # Android's toybox df has no -m; -k works on toybox, busybox and coreutils.
+  local free_kb free_mb
+  free_kb=$(df -k "$HOME" 2>/dev/null | awk 'NR>1 && $4 ~ /^[0-9]+$/ {v=$4} END{print v}') || true
+  if [ -n "${free_kb:-}" ]; then
+    free_mb=$((free_kb / 1024))
+    [ "$free_mb" -ge 1500 ] || warn "only ${free_mb} MB free in \$HOME; Claude Code alone needs ~700 MB during install"
+  else
+    warn "could not determine free space; make sure ~1.5 GB is free"
+  fi
 }
 
 pkg_install() { DEBIAN_FRONTEND=noninteractive pkg install -y "$@"; }
