@@ -9,6 +9,9 @@
 #
 # Usage: ./install.sh [options]      (run ./install.sh --help)
 
+# Re-exec under bash if started with `sh install.sh` (Android's sh is mksh).
+if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
+
 set -euo pipefail
 
 # ---------------------------------------------------------------- settings --
@@ -80,6 +83,8 @@ preflight() {
   [ -d "$PREFIX" ] && [[ "$PREFIX" == *com.termux* ]] || die "this script must run inside Termux (PREFIX=$PREFIX)"
   local arch; arch="$(uname -m)"
   [ "$arch" = "aarch64" ] || die "unsupported CPU arch '$arch' (need aarch64 / arm64-v8a)"
+  [ "$(id -u)" != 0 ] || die "don't run this as root/su; run it as the normal Termux user"
+  command -v pkg >/dev/null || die "'pkg' not found; is this the F-Droid/GitHub build of Termux?"
   ok "Termux on $arch, Android $(getprop ro.build.version.release 2>/dev/null || echo '?'), $(getprop ro.product.model 2>/dev/null || echo 'unknown device')"
   # Android's toybox df has no -m; -k works on toybox, busybox and coreutils.
   local free_kb free_mb
@@ -92,14 +97,16 @@ preflight() {
   fi
 }
 
-pkg_install() { DEBIAN_FRONTEND=noninteractive pkg install -y "$@"; }
+# --force-confnew stops dpkg from pausing on config-file prompts.
+pkg_install() { DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::=--force-confnew "$@"; }
+pkg_refresh() { pkg update; }
 
 base_packages() {
   step "Installing base packages"
   if [ "$SKIP_PKG_UPGRADE" = 0 ]; then
     DEBIAN_FRONTEND=noninteractive pkg upgrade -y -o Dpkg::Options::=--force-confnew
   else
-    pkg update -y
+    pkg_refresh
   fi
   pkg_install curl jq tar gzip coreutils openssl-tool git ripgrep
   ok "base packages"
@@ -122,7 +129,7 @@ setup_glibc() {
   step "Installing glibc-runner (glibc userland for Termux)"
   if [ ! -x "$GLIBC_LD" ]; then
     pkg_install glibc-repo
-    pkg update -y
+    pkg_refresh
     pkg_install glibc-runner
   fi
   pkg_install patchelf
@@ -284,7 +291,8 @@ install_claude_native() {
 
 install_claude_legacy() {
   step "Installing legacy Claude Code $CLAUDE_LEGACY_VERSION (JavaScript on Node)"
-  pkg_install nodejs-lts
+  # nodejs and nodejs-lts conflict; keep whichever is already installed.
+  command -v node >/dev/null || pkg_install nodejs-lts
   DISABLE_AUTOUPDATER=1 npm install -g --force "@anthropic-ai/claude-code@$CLAUDE_LEGACY_VERSION"
   local cli="$PREFIX/lib/node_modules/@anthropic-ai/claude-code/cli.js"
   [ -f "$cli" ] || die "cli.js not found at $cli"
@@ -311,7 +319,7 @@ configure_claude_settings() {
 install_codex() {
   step "Installing Codex CLI (Termux package, built from upstream Rust source)"
   if ! pkg show codex >/dev/null 2>&1; then
-    pkg update -y
+    pkg_refresh
   fi
   pkg show codex >/dev/null 2>&1 || die "Termux repo has no 'codex' package; run 'termux-change-repo' to pick a current mirror and retry"
   pkg_install codex ripgrep
