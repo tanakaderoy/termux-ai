@@ -22,7 +22,9 @@ claude                       # log in with the link it prints
 codex login --device-auth    # then run: codex
 ```
 
-Re-run `bash install.sh` to update both. Options: `--claude-only`, `--codex-only`, `--claude-version latest|stable|2.1.xxx`, `--claude-legacy`, `--skip-upgrade`, `-y`, `--uninstall`.
+The script first checks which Termux packages it needs (`curl`, `jq`, `glibc-runner`, `patchelf`, `codex`, ...). It lists any that are missing and asks before running `pkg install`. Pass `-y` to install them without asking.
+
+Re-run `bash install.sh` to update both. Other options: `--claude-only`, `--codex-only`, `--claude-version latest|stable|2.1.xxx`, `--claude-legacy`, `--upgrade` (runs `pkg upgrade` first), `--uninstall`.
 
 ## Why a script is needed
 

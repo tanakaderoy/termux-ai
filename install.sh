@@ -28,7 +28,7 @@ DO_CODEX=1
 CLAUDE_VERSION="${CLAUDE_VERSION:-stable}"   # stable | latest | x.y.z
 CLAUDE_MODE="native"                          # native | legacy
 ASSUME_YES=0
-SKIP_PKG_UPGRADE=0
+DO_PKG_UPGRADE=0
 UNINSTALL=0
 
 # ------------------------------------------------------------------ output --
@@ -47,8 +47,8 @@ termux-ai installer
   ./install.sh --codex-only        only Codex
   ./install.sh --claude-version V  Claude Code version: stable (default), latest, or e.g. 2.1.346
   ./install.sh --claude-legacy     install Claude Code $CLAUDE_LEGACY_VERSION (pure JS on Node) instead of the native binary
-  ./install.sh --skip-upgrade      don't run 'pkg upgrade' first
-  ./install.sh -y                  answer yes to prompts
+  ./install.sh --upgrade           run 'pkg upgrade' (all Termux packages) first
+  ./install.sh -y                  install missing dependencies without asking
   ./install.sh --uninstall         remove what this script installed (keeps ~/.claude and ~/.codex)
 
 Re-run the script any time to update.
@@ -62,7 +62,8 @@ while [ $# -gt 0 ]; do
     --claude-version) shift; CLAUDE_VERSION="${1:?missing version}" ;;
     --claude-version=*) CLAUDE_VERSION="${1#*=}" ;;
     --claude-legacy)  CLAUDE_MODE="legacy" ;;
-    --skip-upgrade)   SKIP_PKG_UPGRADE=1 ;;
+    --upgrade)        DO_PKG_UPGRADE=1 ;;
+    --skip-upgrade)   ;;  # old flag; upgrading is opt-in now
     -y|--yes)         ASSUME_YES=1 ;;
     --uninstall)      UNINSTALL=1 ;;
     -h|--help)        usage; exit 0 ;;
@@ -71,10 +72,15 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-confirm() {
+confirm() {     # default No
   [ "$ASSUME_YES" = 1 ] && return 0
   [ -t 0 ] || return 1
   local a; read -r -p "$1 [y/N] " a; [[ "$a" =~ ^[Yy] ]]
+}
+confirm_yes() { # default Yes
+  [ "$ASSUME_YES" = 1 ] && return 0
+  [ -t 0 ] || return 1
+  local a; read -r -p "$1 [Y/n] " a; [[ -z "$a" || "$a" =~ ^[Yy] ]]
 }
 
 # ----------------------------------------------------------- preconditions --
@@ -100,16 +106,60 @@ preflight() {
 # --force-confnew stops dpkg from pausing on config-file prompts.
 pkg_install() { DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::=--force-confnew "$@"; }
 pkg_refresh() { pkg update; }
+pkg_installed() { dpkg -s "$1" 2>/dev/null | grep -q '^Status: install ok installed'; }
 
-base_packages() {
-  step "Installing base packages"
-  if [ "$SKIP_PKG_UPGRADE" = 0 ]; then
-    DEBIAN_FRONTEND=noninteractive pkg upgrade -y -o Dpkg::Options::=--force-confnew
-  else
-    pkg_refresh
+# Work out which Termux packages this run needs, show what's missing, and
+# install only after the user says yes (or -y was given).
+required_packages() {
+  echo curl jq tar gzip coreutils openssl-tool
+  if [ "$DO_CLAUDE" = 1 ]; then
+    if [ "$CLAUDE_MODE" = legacy ]; then
+      command -v node >/dev/null || echo nodejs-lts   # nodejs and nodejs-lts conflict
+    else
+      echo glibc-repo glibc-runner patchelf
+    fi
+    echo git ripgrep
   fi
-  pkg_install curl jq tar gzip coreutils openssl-tool git ripgrep
-  ok "base packages"
+  if [ "$DO_CODEX" = 1 ]; then echo codex git ripgrep; fi
+}
+
+ensure_deps() {  # $@ = packages; empty = required_packages
+  step "Checking dependencies"
+  local pkgs=() missing=() p
+  if [ $# -gt 0 ]; then pkgs=("$@"); else read -r -a pkgs <<<"$(required_packages | tr '\n' ' ')"; fi
+  for p in "${pkgs[@]}"; do
+    [[ " ${missing[*]} " == *" $p "* ]] && continue
+    if pkg_installed "$p"; then ok "$p"; else missing+=("$p"); printf '%s  missing%s %s\n' "$Y" "$N" "$p"; fi
+  done
+
+  if [ "$DO_PKG_UPGRADE" = 1 ]; then
+    step "Upgrading all Termux packages (--upgrade)"
+    DEBIAN_FRONTEND=noninteractive pkg upgrade -y -o Dpkg::Options::=--force-confnew
+    DO_PKG_UPGRADE=0
+  fi
+  [ ${#missing[@]} -gt 0 ] || { ok "all dependencies installed"; return 0; }
+
+  echo
+  echo "These Termux packages are needed but not installed:"
+  printf '    %s\n' "${missing[@]}"
+  confirm_yes "Install them now with 'pkg install'?" \
+    || die "missing dependencies. Install them with: pkg install ${missing[*]}  (or re-run with -y)"
+
+  pkg_refresh
+  # glibc-runner lives in the glibc repo, which glibc-repo enables.
+  if [[ " ${missing[*]} " == *" glibc-repo "* ]]; then
+    pkg_install glibc-repo
+    pkg_refresh
+    missing=("${missing[@]/glibc-repo}")
+  fi
+  # shellcheck disable=SC2206 # drop the empty slot left above
+  missing=(${missing[@]})
+  if [[ " ${missing[*]} " == *" codex "* ]] && ! pkg show codex >/dev/null 2>&1; then
+    die "Termux repo has no 'codex' package; run 'termux-change-repo' to pick a current mirror and retry"
+  fi
+  [ ${#missing[@]} -eq 0 ] || pkg_install "${missing[@]}"
+  for p in "${pkgs[@]}"; do pkg_installed "$p" || die "failed to install $p"; done
+  ok "dependencies installed"
 }
 
 # ------------------------------------------------------------- Claude Code --
@@ -126,13 +176,7 @@ resolve_claude_version() {
 }
 
 setup_glibc() {
-  step "Installing glibc-runner (glibc userland for Termux)"
-  if [ ! -x "$GLIBC_LD" ]; then
-    pkg_install glibc-repo
-    pkg_refresh
-    pkg_install glibc-runner
-  fi
-  pkg_install patchelf
+  step "Configuring glibc-runner (glibc userland for Termux)"
   [ -x "$GLIBC_LD" ] || die "glibc loader not found at $GLIBC_LD after installing glibc-runner"
 
   # glibc reads its config from $PREFIX/glibc/etc, which Android doesn't populate.
@@ -292,7 +336,7 @@ install_claude_native() {
 install_claude_legacy() {
   step "Installing legacy Claude Code $CLAUDE_LEGACY_VERSION (JavaScript on Node)"
   # nodejs and nodejs-lts conflict; keep whichever is already installed.
-  command -v node >/dev/null || pkg_install nodejs-lts
+  command -v node >/dev/null || ensure_deps nodejs-lts
   DISABLE_AUTOUPDATER=1 npm install -g --force "@anthropic-ai/claude-code@$CLAUDE_LEGACY_VERSION"
   local cli="$PREFIX/lib/node_modules/@anthropic-ai/claude-code/cli.js"
   [ -f "$cli" ] || die "cli.js not found at $cli"
@@ -317,12 +361,13 @@ configure_claude_settings() {
 
 # ------------------------------------------------------------------- Codex --
 install_codex() {
-  step "Installing Codex CLI (Termux package, built from upstream Rust source)"
-  if ! pkg show codex >/dev/null 2>&1; then
-    pkg_refresh
+  step "Checking Codex CLI (Termux package, built from upstream Rust source)"
+  local newer
+  pkg_refresh >/dev/null 2>&1 || true
+  newer="$(apt list --upgradable 2>/dev/null | awk -F'[/ ]' '$1=="codex"{print $3}')" || true
+  if [ -n "$newer" ]; then
+    if confirm_yes "A newer codex ($newer) is available. Upgrade it?"; then pkg_install codex; fi
   fi
-  pkg show codex >/dev/null 2>&1 || die "Termux repo has no 'codex' package; run 'termux-change-repo' to pick a current mirror and retry"
-  pkg_install codex ripgrep
   local out
   out="$(timeout 60 codex --version 2>&1)" || { printf '%s\n' "$out" >&2; die "codex failed to start"; }
   ok "codex --version -> $out"
@@ -347,7 +392,7 @@ uninstall() {
 main() {
   preflight
   if [ "$UNINSTALL" = 1 ]; then uninstall; exit 0; fi
-  base_packages
+  ensure_deps
 
   if [ "$DO_CLAUDE" = 1 ]; then
     if [ "$CLAUDE_MODE" = legacy ]; then install_claude_legacy; else install_claude_native; fi
