@@ -24,7 +24,31 @@ codex login --device-auth    # then run: codex
 
 The script first checks which Termux packages it needs (`curl`, `jq`, `glibc-runner`, `patchelf`, `codex`, ...). It lists any that are missing and asks before running `pkg install`. Pass `-y` to install them without asking.
 
-Re-run `bash install.sh` to update both. Other options: `--claude-only`, `--codex-only`, `--claude-version latest|stable|2.1.xxx`, `--claude-legacy`, `--upgrade` (runs `pkg upgrade` first), `--uninstall`.
+Before installing Claude Code, the script looks for leftovers from earlier installs:
+- npm global `@anthropic-ai/claude-code` packages
+- other `claude` or `claude-fast` executables on your PATH, or in `~/.local/bin` and `~/.bun/bin`
+- `~/.claude/local` and `~/.local/share/claude`
+- `claude` aliases and functions in `.bashrc`, `.zshrc`, `.profile` and the like
+
+It lists what it finds and asks before cleaning up. Files and folders are moved to `~/.local/share/termux-ai/backup/<date>/`, not deleted, and each rc file is copied there before its lines are commented out.
+
+Re-run `bash install.sh` to update both. Other options: `--claude-only`, `--codex-only`, `--claude-version latest|stable|2.1.xxx`, `--claude-legacy`, `--upgrade` (runs `pkg upgrade` first), `--doctor`, `--uninstall`.
+
+## Which Claude Code version you get
+
+By default you get the newest **stable** release from npm (`npm view @anthropic-ai/claude-code dist-tags`). Use `--claude-version latest` for the newest release. That's the current native build, with the current model list.
+
+The old **2.1.112** (April 2026) is installed only if you pass `--claude-legacy`, or if the native build fails on your phone and you answer yes to the prompt. With `-y`, the script never falls back to it. 2.1.112 shows an older model list and an npm deprecation notice.
+
+To check what's actually running:
+
+```sh
+claude --version          # e.g. 2.1.332 (Claude Code)
+which -a claude           # first entry must be /data/data/com.termux/files/usr/bin/claude
+bash install.sh --doctor  # wrapper mode (patched / ldso / legacy), leftovers, last native error
+```
+
+If the native build fails, the error output is saved to `~/.local/share/termux-ai/claude-native-error.log`.
 
 ## Why a script is needed
 
@@ -43,6 +67,7 @@ Re-run `bash install.sh` to update both. Other options: `--claude-only`, `--code
 `$PREFIX/bin/claude` is a short bash script that:
 
 - **Unsets `LD_PRELOAD`.** Termux's `libtermux-exec` is a bionic library and crashes a glibc process. The wrapper saves the value and restores it through `BASH_ENV` in the shells Claude spawns, so `git`, `npm` and scripts with `#!/usr/bin/env` shebangs keep working inside Claude.
+- **Sets `DISABLE_INSTALLATION_CHECKS=1`** so Claude doesn't tell you to switch from npm to the native installer. That advice doesn't apply here.
 - **Disables the auto-updater** (`DISABLE_AUTOUPDATER=1`, also written to `~/.claude/settings.json`). `claude update` would replace the patched binary with one that can't run. Update by re-running `install.sh`.
 - **Fixes DNS.** It writes `resolv.conf`, `nsswitch.conf` and `hosts` into `$PREFIX/glibc/etc` and preloads a small JS file that points Bun's resolver at 1.1.1.1 and 8.8.8.8. Without this, Claude hangs at "Checking connectivity".
 - **Sets `SHELL`, `TMPDIR` and `CLAUDE_CODE_TMPDIR`** to Termux paths.
