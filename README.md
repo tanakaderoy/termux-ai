@@ -31,7 +31,10 @@ Re-run `bash install.sh` to update both. Options: `--claude-only`, `--codex-only
 | **Claude Code** | Since 2.1.113 the npm package is only a launcher for a closed-source native binary (`@anthropic-ai/claude-code-linux-arm64`, a Bun-compiled glibc ELF; a `-musl` variant also exists). The last pure-JS release is 2.1.112. | Android uses bionic libc, not glibc or musl, so the binary can't start, and npm skips it because the OS reports `android`. There's no source to compile. | Downloads the official linux-arm64 binary from npm, checks its sha512, installs Termux's `glibc-runner`, patches the binary's ELF interpreter with `patchelf`, and puts a wrapper at `$PREFIX/bin/claude`. |
 | **Codex CLI** | Open-source Rust (`openai/codex`, `codex-rs`). npm ships prebuilt Linux musl binaries only. | The musl build can't resolve DNS on Android (no `/etc/resolv.conf`). Building from source needs V8 (`rusty_v8`), which has no Android prebuilt and is impractical to compile on a phone. | Installs Termux's official `codex` package, which Termux's CI builds from the upstream Rust source (including V8) with Android patches. It's a bionic-native binary. |
 
-So "build from source" applies only to Codex, and Termux's package already does that build. Claude Code can't be built from source because Anthropic doesn't publish the source, so the script adapts the official binary instead.
+**Nothing is compiled on your phone.** The script only downloads and configures binaries, so it finishes in minutes rather than hours:
+
+- **Codex** is compiled from OpenAI's Rust source by Termux's build servers and installed as a normal package.
+- **Claude Code** can't be built from source because Anthropic doesn't publish it. The [anthropics/claude-code](https://github.com/anthropics/claude-code) repo holds only docs, plugins and the changelog. The script adapts the official binary instead.
 
 ## What the Claude Code wrapper does
 
