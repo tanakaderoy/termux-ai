@@ -20,7 +20,8 @@ NPU_PORT="${NPU_PORT:-8080}"
 NPU_CTX="${NPU_CTX:-32768}"         # Claude Code and Codex send 9-13K-token prompts
 NPU_MODEL="${NPU_MODEL:-}"                   # default model file name
 NPU_MODELS_DIR="${NPU_MODELS_DIR:-$HOME/models}"
-NPU_MIN_FREE_MB="${NPU_MIN_FREE_MB:-1536}"   # RAM to leave free on top of the model
+NPU_MIN_FREE_MB="${NPU_MIN_FREE_MB:-1024}"   # RAM to leave free on top of model + context
+NPU_KV="${NPU_KV:-q8_0}"                     # context (KV cache) type: q8_0 (about half of f16) or f16
 NPU_SESSION_MB="${NPU_SESSION_MB:-3072}"     # model MB per NPU session (limit ~3.5 GB)
 NPU_BUILD_REPO="${NPU_BUILD_REPO:-}"         # owner/repo whose Actions built llama.cpp
 NPU_TCP_PORT="${NPU_TCP_PORT:-5555}"         # fixed adb port set by `npu offline`
@@ -48,6 +49,7 @@ npu: local LLMs on the Snapdragon Hexagon NPU, through Wireless debugging
   npu offline off         undo that (adb back to Wireless debugging only)
   npu start [MODEL]       start the server on the NPU (MODEL: file name or part of it)
         --ctx N           context size (default $NPU_CTX)
+        --kv q8_0|f16     context memory type (default $NPU_KV)
         --force           skip the free-RAM check
   npu stop                stop the server
   npu status              connection, server, model, free RAM
@@ -212,13 +214,58 @@ healthy() { curl -sf -m 3 "$BASE/health" >/dev/null 2>&1; }
 current_model() { curl -sf -m 3 "$BASE/v1/models" 2>/dev/null | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | head -n1; }
 free_mb() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
 
+# Bytes of KV cache per token of context at f16, read from the GGUF header.
+# Only layers with full attention keep a KV cache: hybrid models (Qwen3.5's
+# full_attention_interval, per-layer head_count_kv arrays with zeros) need far
+# less than their layer count suggests. Prints nothing if it can't tell.
+kv_bytes_per_token() {  # $1 = path to a GGUF file (or its first ~50 MB)
+  command -v python >/dev/null || return 0
+  python -I - "$1" <<'PY' 2>/dev/null || true
+import struct, sys
+T = {0:'<B',1:'<b',2:'<H',3:'<h',4:'<I',5:'<i',6:'<f',7:'<?',10:'<Q',11:'<q',12:'<d'}
+def rd(f, fmt): return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+def rs(f): return f.read(rd(f, '<Q')).decode('utf-8', 'replace')
+def rv(f, t):
+    if t in T: return rd(f, T[t])
+    if t == 8: return rs(f)
+    if t == 9:
+        et = rd(f, '<I'); n = rd(f, '<Q'); return [rv(f, et) for _ in range(n)]
+    raise ValueError(t)
+m = {}
+with open(sys.argv[1], 'rb') as f:
+    if f.read(4) != b'GGUF': sys.exit()
+    rd(f, '<I'); rd(f, '<Q'); n = rd(f, '<Q')
+    for _ in range(n):
+        k = rs(f); m[k] = rv(f, rd(f, '<I'))
+a = m['general.architecture']; g = lambda k, d=None: m.get(f'{a}.{k}', d)
+layers = g('block_count'); heads = g('attention.head_count'); kv = g('attention.head_count_kv', heads)
+if isinstance(heads, list): heads = max(heads)
+hd = g('embedding_length') // heads
+kl = g('attention.key_length', hd); vl = g('attention.value_length', hd)
+if isinstance(kv, list): per_layer = [h for h in kv if h]
+else:
+    iv = g('full_attention_interval')
+    per_layer = [kv] * (layers // iv if iv else layers)
+print(sum(h * (kl + vl) * 2 for h in per_layer))
+PY
+}
+
+model_kv_bpt() {  # $1 = model file name -> bytes/token at f16, or nothing
+  if [ -f "$NPU_MODELS_DIR/$1" ]; then kv_bytes_per_token "$NPU_MODELS_DIR/$1"; return; fi
+  local tmp; tmp=$(mktemp "${TMPDIR:-$PREFIX/tmp}/npu-head.XXXXXX")
+  adb -s "$NPU_SERIAL" exec-out "head -c 60000000 $REMOTE_GGUF/$1" > "$tmp" 2>/dev/null
+  kv_bytes_per_token "$tmp"; rm -f "$tmp"
+}
+
 cmd_start() {
-  local want="" ctx=$NPU_CTX force=0
+  local want="" ctx=$NPU_CTX force=0 kv=$NPU_KV
   while [ $# -gt 0 ]; do
     case "$1" in
       --ctx) shift; ctx=${1:?}; ;;
       --ctx=*) ctx=${1#*=} ;;
       --force) force=1 ;;
+      --kv) shift; kv=${1:?} ;;
+      --kv=*) kv=${1#*=} ;;
       -*) die "unknown option $1" ;;
       *) want=$1 ;;
     esac; shift
@@ -230,24 +277,35 @@ cmd_start() {
     die "a llama-server is running but not answering. Run: npu stop"
   fi
 
-  local f size_b size_mb ndev devs i alias need_mb have_mb
+  case "$kv" in q8_0|f16) ;; *) die "--kv must be q8_0 or f16" ;; esac
+  local f size_b size_mb ndev devs i alias need_mb have_mb bpt kv_mb kv_note compute_mb=400 kvargs=""
   f=$(resolve_model "$want") || exit 1
   ensure_remote_model "$f"
   size_b=$(ash "stat -c %s $REMOTE_GGUF/$f" | tr -d '\r'); size_mb=$(( size_b / 1048576 ))
 
-  # A phone that runs out of RAM can reboot outright. Check first.
-  need_mb=$(( size_mb + ctx / 16 + NPU_MIN_FREE_MB )); have_mb=$(free_mb)
-  if [ "$force" = 0 ] && [ "$have_mb" -lt "$need_mb" ]; then
-    die "only $have_mb MB of RAM free; $f needs about $need_mb MB (model ${size_mb} MB + context + ${NPU_MIN_FREE_MB} MB headroom).
-     Close other apps (or swipe them away in Recents), use a smaller model or --ctx, or pass --force."
+  # A phone that runs out of RAM can reboot outright. Check first, using the
+  # model's real KV-cache size (q8_0 is 34/64 of f16).
+  bpt=$(model_kv_bpt "$f")
+  if [ -n "$bpt" ]; then
+    kv_mb=$(( bpt * ctx / 1048576 )); [ "$kv" = q8_0 ] && kv_mb=$(( kv_mb * 34 / 64 ))
+    kv_note="context $kv_mb MB"
+  else
+    kv_mb=$(( ctx / 8 )); kv_note="context ~$kv_mb MB (guessed; install python for an exact figure)"
   fi
+  need_mb=$(( size_mb + kv_mb + compute_mb + NPU_MIN_FREE_MB )); have_mb=$(free_mb)
+  info "memory: model $size_mb MB + $kv_note ($kv, $ctx tokens) + work ${compute_mb} MB + headroom ${NPU_MIN_FREE_MB} MB = $need_mb MB; free: $have_mb MB"
+  if [ "$force" = 0 ] && [ "$have_mb" -lt "$need_mb" ]; then
+    die "not enough free RAM ($have_mb MB < $need_mb MB).
+     Close other apps (Recents > Close all), use a smaller model or a smaller --ctx, or pass --force."
+  fi
+  [ "$kv" = q8_0 ] && kvargs="-ctk q8_0 -ctv q8_0 -fa on"
 
   ndev=$(( (size_mb + NPU_SESSION_MB - 1) / NPU_SESSION_MB )); [ "$ndev" -ge 1 ] || ndev=1
   devs=HTP0; for ((i=1; i<ndev; i++)); do devs="$devs,HTP$i"; done
   alias=${f%.gguf}
   info "starting $f ($(human_mb "$size_b"), $ndev NPU session(s), context $ctx)"
   # -n plus nohup ... & lets `adb shell` return at once while the server keeps running.
-  ash -n "cd $REMOTE; export LD_LIBRARY_PATH=$REMOTE/lib GGML_HEXAGON_DEVICES=$ndev; nohup ./bin/llama-server -m $REMOTE_GGUF/$f --alias $alias --device $devs -ngl 99 -c $ctx --jinja --host 127.0.0.1 --port $NPU_PORT >$REMOTE_LOG 2>&1 </dev/null &"
+  ash -n "cd $REMOTE; export LD_LIBRARY_PATH=$REMOTE/lib GGML_HEXAGON_DEVICES=$ndev; nohup ./bin/llama-server -m $REMOTE_GGUF/$f --alias $alias --device $devs -ngl 99 -c $ctx $kvargs --jinja --host 127.0.0.1 --port $NPU_PORT >$REMOTE_LOG 2>&1 </dev/null &"
 
   for i in $(seq 1 180); do
     healthy && break

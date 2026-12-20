@@ -74,8 +74,8 @@ Then turn on **Settings > Developer options > Wireless debugging**. Unfold the F
 npu pair 37115 482913                 # once: port + code from "Pair device with pairing code"
 npu connect 45635                     # port from the main Wireless debugging screen (changes on reboot)
 npu install-build                     # fetch the latest successful build and copy it to the phone
-npu pull ibm-granite/granite-4.2-8b-GGUF granite-4.2-8b-Q4_0.gguf
-npu start granite                     # or: npu start  (last-used model)
+npu pull unsloth/Qwen3.5-4B-GGUF Qwen3.5-4B-Q4_0.gguf
+npu start qwen                        # or: npu start  (last-used model)
 ```
 
 ### Using it
@@ -114,11 +114,21 @@ Prompt reading is about 27× faster on the NPU, which matters most for coding ag
 
 ### Limits and safety
 
-- **RAM.** The phone can hard-reboot if it runs out. It happened once in testing, with the 8B model, a 32K context and about 1.5 GB free. `npu start` refuses unless free RAM covers the model, the context and 1.5 GB of headroom. Close apps first, or override with `--ctx N` or `--force`.
-- **Context.** Claude Code's and Codex's built-in prompts are 9-13K tokens, so `npu` defaults to `--ctx 32768`.
+- **RAM.** The phone can hard-reboot, or overheat and kill Termux, if it runs out. On a 12 GB Fold 8, only about 4 GB is free even with every app closed, because Android and One UI keep the rest. Before starting, `npu start` reads the model's layer layout from the GGUF file and adds up the model, its context memory (KV cache), about 400 MB of working memory, and 1 GB of headroom. It refuses if that's more than is free. `--ctx N`, `--kv f16` and `--force` change this.
+- **Context memory depends on the model, not just its size.** Only layers with full attention keep a KV cache. Hybrid models like Qwen3.5 have full attention in 1 layer out of 4, so they need far less:
+
+  | Model | Attention layers | KV per token (f16) | 32K context, q8_0 |
+  |---|---|---|---|
+  | Llama 3.2 1B | 16 / 16 | 32 KB | 0.5 GB |
+  | Qwen3.5 4B | 8 / 32 | 32 KB | 0.5 GB |
+  | Granite 4.2 8B | 40 / 40 | 160 KB | 2.7 GB (5 GB at f16) |
+
+  `npu` stores the context as q8_0 (`-ctk q8_0 -ctv q8_0 -fa on`), about half the size of f16.
+- **What fits on a 12 GB phone:** 3-4B models in Q4_0 (about 2-2.6 GB), such as `unsloth/Qwen3.5-4B-GGUF` `Qwen3.5-4B-Q4_0.gguf`. Granite 4.2 8B runs (11.5 tok/s) but leaves about 0.8 GB free and overheated the phone. The 32K-context attempt rebooted it.
+- **Context.** Claude Code's and Codex's built-in prompts are 9-13K tokens, so `npu` defaults to `--ctx 32768`. Use 16384 if memory is short.
 - **Model size per NPU session is about 3.5 GB.** `npu` splits bigger models across sessions automatically (`GGML_HEXAGON_DEVICES`, `--device HTP0,HTP1`).
 - **Quant types.** Use **Q4_0** (or Q8_0 / MXFP4). Other types may fall back to the CPU.
-- **Quality.** 1B models can't drive Claude Code or Codex; they loop. Use 8B or larger for agent work, and expect much weaker results than cloud Claude/GPT. Small edits, explanations and scripts work. Big multi-step tasks don't.
+- **Quality.** Local models are much weaker than cloud Claude/GPT. 1B models can't drive Claude Code or Codex; they loop. The 3-4B models that fit a 12 GB phone are good for chat, explaining code, short scripts and small edits, but unreliable as agents for multi-step tasks. For those, use the cloud models.
 - **Battery optimization.** Turn it off for Termux, or Android may kill adb during long runs.
 
 ## Why a script is needed
