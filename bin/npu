@@ -1,0 +1,341 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# npu: run llama.cpp on the phone's Hexagon NPU and point Claude Code / Codex at it.
+#
+# Termux's app sandbox can't open the NPU (/dev/fastrpc-*), but Android's debug
+# shell (uid 2000) can. So the server runs under `adb shell` over Wireless
+# debugging, from /data/local/tmp, and listens on 127.0.0.1:8080. Everything in
+# Termux talks to it over localhost.
+#
+# Part of termux-ai. Run `npu help`.
+
+set -uo pipefail
+
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/termux-ai"
+CONF="$CONF_DIR/npu.env"
+[ -f "$CONF" ] && . "$CONF"
+
+NPU_SERIAL="${NPU_SERIAL:-}"
+NPU_PORT="${NPU_PORT:-8080}"
+NPU_CTX="${NPU_CTX:-32768}"         # Claude Code and Codex send 9-13K-token prompts
+NPU_MODEL="${NPU_MODEL:-}"                   # default model file name
+NPU_MODELS_DIR="${NPU_MODELS_DIR:-$HOME/models}"
+NPU_MIN_FREE_MB="${NPU_MIN_FREE_MB:-1536}"   # RAM to leave free on top of the model
+NPU_SESSION_MB="${NPU_SESSION_MB:-3072}"     # model MB per NPU session (limit ~3.5 GB)
+NPU_BUILD_REPO="${NPU_BUILD_REPO:-}"         # owner/repo whose Actions built llama.cpp
+
+REMOTE=/data/local/tmp/llama.cpp
+REMOTE_GGUF=/data/local/tmp/gguf
+REMOTE_LOG=/data/local/tmp/llama-server.log
+BASE="http://127.0.0.1:$NPU_PORT"
+
+if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else B='' G='' Y='' R='' N=''; fi
+ok()   { printf '%s  ok%s %s\n' "$G" "$N" "$*"; }
+info() { printf '%s==>%s %s\n' "$B" "$N" "$*"; }
+warn() { printf '%swarn%s %s\n' "$Y" "$N" "$*" >&2; }
+die()  { printf '%serror%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+npu: local LLMs on the Snapdragon Hexagon NPU, through Wireless debugging
+
+  npu connect PORT        connect to this phone's Wireless debugging (port from
+                          Settings > Developer options > Wireless debugging)
+  npu pair PORT CODE      first time only: pair using "Pair device with pairing code"
+  npu start [MODEL]       start the server on the NPU (MODEL: file name or part of it)
+        --ctx N           context size (default $NPU_CTX)
+        --force           skip the free-RAM check
+  npu stop                stop the server
+  npu status              connection, server, model, free RAM
+  npu log                 follow the server log
+  npu models              models on the phone and in $NPU_MODELS_DIR
+  npu pull REPO FILE      download a GGUF from Hugging Face into $NPU_MODELS_DIR
+                          e.g. npu pull ibm-granite/granite-4.2-8b-GGUF granite-4.2-8b-Q4_0.gguf
+  npu bench [MODEL]       llama-bench on the NPU vs the CPU
+  npu install-build [ID]  fetch the llama.cpp NPU build from GitHub Actions and copy it over
+  npu chat                open the browser chat page
+  npu codex [ARGS]        run Codex against the local model
+  npu claude [ARGS]       run Claude Code against the local model
+  npu env                 print OPENAI_*/ANTHROPIC_* exports for other tools
+
+Server: $BASE (OpenAI /v1/chat/completions and /v1/responses, Anthropic /v1/messages)
+Settings are saved in $CONF.
+EOF
+}
+
+save_conf() {  # KEY VALUE
+  mkdir -p "$CONF_DIR"; touch "$CONF"
+  grep -v "^$1=" "$CONF" > "$CONF.tmp" || true
+  printf '%s=%q\n' "$1" "$2" >> "$CONF.tmp"; mv "$CONF.tmp" "$CONF"
+}
+
+need() { command -v "$1" >/dev/null || die "'$1' not found. Install it with: pkg install $2"; }
+
+# ------------------------------------------------------------------- adb --
+connected() { [ -n "$NPU_SERIAL" ] && adb -s "$NPU_SERIAL" get-state >/dev/null 2>&1; }
+
+ensure_adb() {
+  need adb android-tools
+  connected && return 0
+  if [ -n "$NPU_SERIAL" ]; then adb connect "$NPU_SERIAL" >/dev/null 2>&1; connected && return 0; fi
+  # Fall back to any device adb already knows about.
+  local s; s=$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device"{print $1; exit}')
+  if [ -n "$s" ]; then NPU_SERIAL=$s; save_conf NPU_SERIAL "$s"; return 0; fi
+  die "not connected. Turn on Wireless debugging, then run: npu connect PORT
+     (PORT is under 'IP address & Port' on the Wireless debugging screen; it changes after a reboot)"
+}
+
+ash() { adb -s "$NPU_SERIAL" shell "$@"; }
+
+cmd_pair() {
+  need adb android-tools
+  [ $# -eq 2 ] || die "usage: npu pair PORT CODE  (from 'Pair device with pairing code')"
+  adb pair "127.0.0.1:$1" "$2"
+}
+
+cmd_connect() {
+  need adb android-tools
+  [ $# -eq 1 ] || die "usage: npu connect PORT"
+  local s="127.0.0.1:$1"
+  adb connect "$s" | grep -q '^connected\|already connected' || die "adb couldn't connect to $s. Is Wireless debugging on, and is that the port on its main screen (not the pairing port)? First time? Run: npu pair PORT CODE"
+  NPU_SERIAL=$s; save_conf NPU_SERIAL "$s"
+  ok "connected to $s"
+  ash "test -x $REMOTE/bin/llama-server" || warn "llama.cpp NPU build isn't on the phone yet. Run: npu install-build"
+}
+
+# ---------------------------------------------------------------- models --
+human_mb() { awk -v b="$1" 'BEGIN{printf "%.1f GB", b/1073741824}'; }
+
+remote_models() { ash "ls $REMOTE_GGUF 2>/dev/null" | tr -d '\r' | grep '\.gguf$' || true; }
+
+resolve_model() {  # $1 = name or substring (optional) -> file name on stdout
+  local want="${1:-$NPU_MODEL}" all hits
+  all=$( { remote_models; ls "$NPU_MODELS_DIR" 2>/dev/null | grep '\.gguf$'; } | sort -u)
+  [ -n "$all" ] || die "no models. Download one with: npu pull REPO FILE"
+  if [ -z "$want" ]; then echo "$all" | head -n1; return; fi
+  hits=$(echo "$all" | grep -iF -- "$want" || true)
+  [ -n "$hits" ] || die "no model matching '$want'. Run: npu models"
+  [ "$(echo "$hits" | wc -l)" -eq 1 ] || die "'$want' matches several models:
+$hits"
+  echo "$hits"
+}
+
+ensure_remote_model() {  # $1 file name
+  local f=$1 lsz rsz
+  rsz=$(ash "stat -c %s $REMOTE_GGUF/$f 2>/dev/null" | tr -d '\r')
+  if [ -f "$NPU_MODELS_DIR/$f" ]; then
+    lsz=$(stat -c %s "$NPU_MODELS_DIR/$f")
+    if [ "$rsz" != "$lsz" ]; then
+      info "copying $f to the phone's debug-shell folder"
+      ash "mkdir -p $REMOTE_GGUF" && adb -s "$NPU_SERIAL" push "$NPU_MODELS_DIR/$f" "$REMOTE_GGUF/" | tail -n1 || die "copy failed"
+    fi
+  else
+    [ -n "$rsz" ] || die "$f isn't on the phone"
+  fi
+}
+
+cmd_models() {
+  ensure_adb
+  info "on the NPU side ($REMOTE_GGUF):"
+  ash "cd $REMOTE_GGUF 2>/dev/null && for f in *.gguf; do [ -f \"\$f\" ] && echo \"  \$(stat -c %s \"\$f\") \$f\"; done" | tr -d '\r' |
+    while read -r sz f; do printf '  %-48s %s\n' "$f" "$(human_mb "$sz")"; done
+  info "downloaded ($NPU_MODELS_DIR):"
+  for f in "$NPU_MODELS_DIR"/*.gguf; do [ -f "$f" ] && printf '  %-48s %s\n' "${f##*/}" "$(human_mb "$(stat -c %s "$f")")"; done
+  [ -n "$NPU_MODEL" ] && echo "  default: $NPU_MODEL"
+  true
+}
+
+cmd_pull() {
+  [ $# -eq 2 ] || die "usage: npu pull HF_REPO FILE.gguf"
+  need curl curl
+  local repo=$1 file=$2 url size have
+  mkdir -p "$NPU_MODELS_DIR"
+  url="https://huggingface.co/$repo/resolve/main/$file"
+  size=$(curl -sfIL "$url" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-length"{v=$2} END{print v}')
+  [ -n "$size" ] || die "can't find $file in $repo"
+  info "downloading $file ($(human_mb "$size")) into $NPU_MODELS_DIR"
+  case "$file" in *Q4_0*|*q4_0*|*Q8_0*|*q8_0*|*MXFP4*|*mxfp4*) ;; *) warn "the NPU backend is fastest with Q4_0 / Q8_0 / MXFP4. Other types may fall back to the CPU." ;; esac
+  curl -fL --retry 5 -C - -o "$NPU_MODELS_DIR/$file.part" "$url" || die "download failed (re-run to resume)"
+  have=$(stat -c %s "$NPU_MODELS_DIR/$file.part")
+  [ "$have" = "$size" ] || die "got $have bytes, expected $size (re-run to resume)"
+  [ "$(head -c4 "$NPU_MODELS_DIR/$file.part")" = GGUF ] || die "$file isn't a GGUF file"
+  mv "$NPU_MODELS_DIR/$file.part" "$NPU_MODELS_DIR/$file"
+  ok "saved $NPU_MODELS_DIR/$file. Start it with: npu start ${file%.gguf}"
+}
+
+# ---------------------------------------------------------------- server --
+server_pid() { ash 'pidof llama-server' 2>/dev/null | tr -d '\r'; }
+healthy() { curl -sf -m 3 "$BASE/health" >/dev/null 2>&1; }
+current_model() { curl -sf -m 3 "$BASE/v1/models" 2>/dev/null | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | head -n1; }
+free_mb() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
+
+cmd_start() {
+  local want="" ctx=$NPU_CTX force=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --ctx) shift; ctx=${1:?}; ;;
+      --ctx=*) ctx=${1#*=} ;;
+      --force) force=1 ;;
+      -*) die "unknown option $1" ;;
+      *) want=$1 ;;
+    esac; shift
+  done
+  ensure_adb
+  ash "test -x $REMOTE/bin/llama-server" || die "llama.cpp NPU build isn't on the phone. Run: npu install-build"
+  if [ -n "$(server_pid)" ]; then
+    healthy && { ok "already running: $(current_model) at $BASE (npu stop first to switch)"; return 0; }
+    die "a llama-server is running but not answering. Run: npu stop"
+  fi
+
+  local f size_b size_mb ndev devs i alias need_mb have_mb
+  f=$(resolve_model "$want") || exit 1
+  ensure_remote_model "$f"
+  size_b=$(ash "stat -c %s $REMOTE_GGUF/$f" | tr -d '\r'); size_mb=$(( size_b / 1048576 ))
+
+  # A phone that runs out of RAM can reboot outright. Check first.
+  need_mb=$(( size_mb + ctx / 16 + NPU_MIN_FREE_MB )); have_mb=$(free_mb)
+  if [ "$force" = 0 ] && [ "$have_mb" -lt "$need_mb" ]; then
+    die "only $have_mb MB of RAM free; $f needs about $need_mb MB (model ${size_mb} MB + context + ${NPU_MIN_FREE_MB} MB headroom).
+     Close other apps (or swipe them away in Recents), use a smaller model or --ctx, or pass --force."
+  fi
+
+  ndev=$(( (size_mb + NPU_SESSION_MB - 1) / NPU_SESSION_MB )); [ "$ndev" -ge 1 ] || ndev=1
+  devs=HTP0; for ((i=1; i<ndev; i++)); do devs="$devs,HTP$i"; done
+  alias=${f%.gguf}
+  info "starting $f ($(human_mb "$size_b"), $ndev NPU session(s), context $ctx)"
+  # -n plus nohup ... & lets `adb shell` return at once while the server keeps running.
+  ash -n "cd $REMOTE; export LD_LIBRARY_PATH=$REMOTE/lib GGML_HEXAGON_DEVICES=$ndev; nohup ./bin/llama-server -m $REMOTE_GGUF/$f --alias $alias --device $devs -ngl 99 -c $ctx --jinja --host 127.0.0.1 --port $NPU_PORT >$REMOTE_LOG 2>&1 </dev/null &"
+
+  for i in $(seq 1 180); do
+    healthy && break
+    if [ "$i" -gt 3 ] && [ -z "$(server_pid)" ]; then
+      ash "tail -n 15 $REMOTE_LOG" >&2; die "server exited during startup (log above; full log: npu log)"
+    fi
+    sleep 1
+  done
+  healthy || die "server didn't come up in 180 s. See: npu log"
+  save_conf NPU_MODEL "$f"; NPU_MODEL=$f
+  ok "$alias is running on the NPU at $BASE (took ${i}s)"
+  echo "     browser: $BASE    codex: npu codex    claude: npu claude"
+}
+
+cmd_stop() {
+  ensure_adb
+  local p; p=$(server_pid)
+  [ -n "$p" ] || { ok "not running"; return 0; }
+  ash "kill $p"; sleep 1
+  [ -z "$(server_pid)" ] || { ash "kill -9 $p"; sleep 1; }
+  ok "stopped"
+}
+
+cmd_status() {
+  need adb android-tools
+  if connected; then ok "adb: $NPU_SERIAL"; else warn "adb: not connected (npu connect PORT)"; fi
+  if healthy; then ok "server: $(current_model) at $BASE"; else echo "  server: not running"; fi
+  echo "  default model: ${NPU_MODEL:-none}"
+  echo "  free RAM: $(free_mb) MB"
+}
+
+cmd_log() { ensure_adb; ash "tail -n 40 -f $REMOTE_LOG"; }
+
+cmd_bench() {
+  ensure_adb
+  local f; f=$(resolve_model "${1:-}") || exit 1
+  ensure_remote_model "$f"
+  info "NPU (HTP0)"
+  ash "cd $REMOTE; export LD_LIBRARY_PATH=$REMOTE/lib; ./bin/llama-bench -m $REMOTE_GGUF/$f -dev HTP0 -ngl 99 -p 512 -n 64 -r 2 2>&1" | grep -E '^\||rror'
+  info "CPU (8 threads)"
+  ash "cd $REMOTE; export LD_LIBRARY_PATH=$REMOTE/lib; ./bin/llama-bench -m $REMOTE_GGUF/$f -dev none -ngl 0 -t 8 -p 512 -n 64 -r 2 2>&1" | grep -E '^\||rror'
+}
+
+cmd_install_build() {
+  need gh gh; ensure_adb
+  local repo=$NPU_BUILD_REPO run=${1:-} dir
+  if [ -z "$repo" ]; then
+    local here; here=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+    repo=$(git -C "$here" remote get-url origin 2>/dev/null | sed -E 's#(git@github.com:|https://github.com/)##; s#\.git$##')
+  fi
+  [ -n "$repo" ] || die "set NPU_BUILD_REPO=owner/repo (the repo whose Actions run built llama.cpp)"
+  if [ -z "$run" ]; then
+    run=$(gh run list --repo "$repo" --workflow llama-npu.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+    [ -n "$run" ] || die "no successful 'llama.cpp NPU build' run in $repo. Start one: gh workflow run llama-npu.yml --repo $repo"
+  fi
+  dir=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/npu-build.XXXXXX")
+  info "downloading build from $repo run $run"
+  gh run download "$run" --repo "$repo" --name llama-cpp-npu-android --dir "$dir" || die "download failed"
+  tar -xzf "$dir/llama-cpp-npu-android.tar.gz" -C "$dir" || die "bad archive"
+  [ -f "$dir/llama.cpp/lib/libggml-htp-v81.so" ] || warn "no v81 NPU library in this build"
+  if [ -n "$(server_pid)" ]; then cmd_stop; fi
+  ash "rm -rf $REMOTE.new" && adb -s "$NPU_SERIAL" push "$dir/llama.cpp" "$REMOTE.new" | tail -n1 || die "copy failed"
+  ash "chmod 755 $REMOTE.new/bin/* && rm -rf $REMOTE && mv $REMOTE.new $REMOTE" || die "install failed"
+  rm -rf "$dir"
+  ok "installed llama.cpp $(ash "cat $REMOTE/LLAMA_CPP_COMMIT 2>/dev/null" | tr -d '\r' | cut -c1-10) to $REMOTE"
+}
+
+# --------------------------------------------------------------- clients --
+ensure_server() {
+  healthy && return 0
+  info "server isn't running; starting it"
+  cmd_start || exit 1
+}
+
+cmd_codex() {
+  need codex codex; ensure_server
+  local m; m=$(current_model)
+  exec codex \
+    -c model_provider=npu \
+    -c 'model_providers.npu.name="Local NPU (llama.cpp)"' \
+    -c "model_providers.npu.base_url=\"$BASE/v1\"" \
+    -c 'model_providers.npu.wire_api="responses"' \
+    -m "$m" "$@"
+}
+
+cmd_claude() {
+  command -v claude >/dev/null || die "claude isn't installed (run termux-ai's install.sh)"
+  ensure_server
+  local m; m=$(current_model)
+  # Only for this process: your normal `claude` keeps using your Anthropic account.
+  ANTHROPIC_BASE_URL="$BASE" ANTHROPIC_AUTH_TOKEN=local-npu ANTHROPIC_API_KEY= \
+  ANTHROPIC_MODEL="$m" ANTHROPIC_DEFAULT_OPUS_MODEL="$m" ANTHROPIC_DEFAULT_SONNET_MODEL="$m" \
+  ANTHROPIC_DEFAULT_HAIKU_MODEL="$m" ANTHROPIC_SMALL_FAST_MODEL="$m" \
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    exec claude "$@"
+}
+
+cmd_env() {
+  local m; m=$(current_model); m=${m:-${NPU_MODEL%.gguf}}
+  cat <<EOF
+export OPENAI_BASE_URL=$BASE/v1
+export OPENAI_API_KEY=local-npu
+export OPENAI_MODEL=$m
+# Anthropic-format tools:
+# export ANTHROPIC_BASE_URL=$BASE ANTHROPIC_AUTH_TOKEN=local-npu ANTHROPIC_MODEL=$m
+EOF
+}
+
+cmd_chat() {
+  ensure_server
+  if command -v termux-open-url >/dev/null; then termux-open-url "$BASE"; else echo "open $BASE in your browser"; fi
+}
+
+# ------------------------------------------------------------------ main --
+sub=${1:-help}; [ $# -gt 0 ] && shift
+case "$sub" in
+  connect) cmd_connect "$@" ;;
+  pair) cmd_pair "$@" ;;
+  start) cmd_start "$@" ;;
+  stop) cmd_stop ;;
+  restart) cmd_stop; cmd_start "$@" ;;
+  status) cmd_status ;;
+  log|logs) cmd_log ;;
+  models) cmd_models ;;
+  pull) cmd_pull "$@" ;;
+  bench) cmd_bench "$@" ;;
+  install-build) cmd_install_build "$@" ;;
+  chat) cmd_chat ;;
+  codex) cmd_codex "$@" ;;
+  claude) cmd_claude "$@" ;;
+  env) cmd_env ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac

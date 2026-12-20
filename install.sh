@@ -31,6 +31,7 @@ ASSUME_YES=0
 DO_PKG_UPGRADE=0
 UNINSTALL=0
 DOCTOR=0
+DO_NPU=0
 
 # ------------------------------------------------------------------ output --
 if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else B='' G='' Y='' R='' N=''; fi
@@ -50,6 +51,8 @@ termux-ai installer
   ./install.sh --claude-legacy     install Claude Code $CLAUDE_LEGACY_VERSION (pure JS on Node) instead of the native binary
   ./install.sh --upgrade           run 'pkg upgrade' (all Termux packages) first
   ./install.sh -y                  install missing dependencies without asking
+  ./install.sh --npu              also set up 'npu': local models on the Hexagon NPU (see README)
+  ./install.sh --npu-only         only set up 'npu'
   ./install.sh --doctor            show which claude/codex will run, their versions, and why
   ./install.sh --uninstall         remove what this script installed (keeps ~/.claude and ~/.codex)
 
@@ -69,6 +72,8 @@ while [ $# -gt 0 ]; do
     -y|--yes)         ASSUME_YES=1 ;;
     --uninstall)      UNINSTALL=1 ;;
     --doctor)         DOCTOR=1 ;;
+    --npu)            DO_NPU=1 ;;
+    --npu-only)       DO_NPU=1; DO_CLAUDE=0; DO_CODEX=0 ;;
     -h|--help)        usage; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
@@ -124,6 +129,7 @@ required_packages() {
     echo git ripgrep
   fi
   if [ "$DO_CODEX" = 1 ]; then echo codex git ripgrep; fi
+  if [ "$DO_NPU" = 1 ]; then echo android-tools gh; fi
 }
 
 ensure_deps() {  # $@ = packages; empty = required_packages
@@ -510,6 +516,7 @@ doctor() {
   echo "  codex --version:     $(timeout 60 codex --version 2>&1 | head -n1)"
   echo "  glibc loader:        $([ -x "$GLIBC_LD" ] && echo "$GLIBC_LD" || echo missing)"
   if [ -f "$NATIVE_LOG" ]; then echo "  last native failure ($NATIVE_LOG):"; tail -n 20 "$NATIVE_LOG" | sed 's/^/    /'; fi
+  echo "  npu:                 $(command -v npu >/dev/null && npu status 2>&1 | tr -s ' ' | paste -sd ';' - || echo "not set up (./install.sh --npu-only)")"
   check_path_shadowing
   find_old_installs
   if [ $(( ${#OLD_NPM[@]} + ${#OLD_BINS[@]} + ${#OLD_DIRS[@]} + ${#RC_HITS[@]} )) -gt 0 ]; then
@@ -521,12 +528,31 @@ doctor() {
   fi
 }
 
+# --------------------------------------------------------------------- NPU --
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+install_npu() {
+  step "Setting up npu (local models on the Hexagon NPU)"
+  [ -f "$SCRIPT_DIR/bin/npu" ] || die "missing $SCRIPT_DIR/bin/npu"
+  chmod 755 "$SCRIPT_DIR/bin/npu"
+  if [ -e "$PREFIX/bin/npu" ] && [ ! -L "$PREFIX/bin/npu" ]; then
+    die "$PREFIX/bin/npu exists and isn't ours; move it away and re-run"
+  fi
+  ln -sfn "$SCRIPT_DIR/bin/npu" "$PREFIX/bin/npu"
+  ok "linked $PREFIX/bin/npu -> $SCRIPT_DIR/bin/npu (works from any folder)"
+  case "$(getprop ro.soc.model 2>/dev/null)" in
+    SM8850*|SM8750*|SM8650*|SM8550*) ok "Snapdragon $(getprop ro.soc.model) has a supported Hexagon NPU" ;;
+    *) warn "this phone's chip ($(getprop ro.soc.model 2>/dev/null || echo unknown)) may not have an NPU llama.cpp supports" ;;
+  esac
+}
+
 # --------------------------------------------------------------- uninstall --
 uninstall() {
   step "Uninstalling termux-ai components"
   if [ -f "$PREFIX/bin/claude" ] && grep -q 'termux-ai' "$PREFIX/bin/claude"; then
     rm -f "$PREFIX/bin/claude"; ok "removed claude wrapper"
   fi
+  if [ -L "$PREFIX/bin/npu" ]; then rm -f "$PREFIX/bin/npu"; ok "removed npu link"; fi
   rm -rf "$TERMUX_AI_HOME"; ok "removed $TERMUX_AI_HOME"
   npm ls -g @anthropic-ai/claude-code >/dev/null 2>&1 && npm uninstall -g @anthropic-ai/claude-code || true
   if confirm "Also uninstall the 'codex' package?"; then pkg uninstall -y codex || true; fi
@@ -547,10 +573,12 @@ main() {
     check_path_shadowing
   fi
   if [ "$DO_CODEX" = 1 ]; then install_codex; fi
+  if [ "$DO_NPU" = 1 ]; then install_npu; fi
 
   step "Done"
   [ "$DO_CLAUDE" = 0 ] || echo "  claude   -> run 'claude' and follow the login link (see README for headless login)"
   [ "$DO_CODEX" = 0 ]  || echo "  codex    -> run 'codex login --device-auth', then 'codex'"
+  [ "$DO_NPU" = 0 ]    || echo "  npu      -> turn on Wireless debugging, 'npu pair PORT CODE' once, then 'npu connect PORT', 'npu install-build', 'npu start'"
   echo "  update   -> re-run ./install.sh"
 }
 

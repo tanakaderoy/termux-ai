@@ -1,6 +1,6 @@
 # termux-ai
 
-Run **Claude Code** and **OpenAI Codex CLI** natively in [Termux](https://termux.dev) on Android, no proot or Linux container.
+Run **Claude Code** and **OpenAI Codex CLI** natively in [Termux](https://termux.dev) on Android, no proot or Linux container. Optionally, run **local models on the phone's NPU** with no internet, and point Claude Code or Codex at them ([below](#local-models-on-the-npu-offline)).
 
 Target: Samsung Galaxy S25 / S25+ / S25 Ultra and newer (Snapdragon 8 Elite for Galaxy, 64-bit only). In Termux terms that's **`aarch64`** (Android ABI `arm64-v8a`, npm `arm64`). Any aarch64 Android phone on Android 10+ should work the same way.
 
@@ -50,6 +50,67 @@ bash install.sh --doctor  # wrapper mode (patched / ldso / legacy), leftovers, l
 
 If the native build fails, the error output is saved to `~/.local/share/termux-ai/claude-native-error.log`.
 
+## Local models on the NPU (offline)
+
+`npu` runs [llama.cpp](https://github.com/ggml-org/llama.cpp) on the Snapdragon's Hexagon NPU and serves it at `http://127.0.0.1:8080`. That address works with Claude Code, Codex, the browser, and any OpenAI-compatible tool. Nothing leaves the phone, and it works in airplane mode.
+
+Tested on a Galaxy Z Fold 8 (Snapdragon 8 Elite Gen 5, SM8850, Hexagon v81, 12 GB RAM). The llama.cpp Hexagon backend also supports v73/v75/v79 (8 Gen 3 / 8 Elite).
+
+### How it works, and why it needs Wireless debugging
+
+- **Termux can't open the NPU.** Android's SELinux policy blocks the `untrusted_app` domain from `/dev/fastrpc-cdsp`. Android's debug shell (`adb shell`, uid 2000) can open it read-only, which is all Qualcomm's FastRPC needs. So `npu` uses Wireless debugging to talk to the phone's own adb. The server runs as the shell user from `/data/local/tmp`, and Termux talks to it over localhost.
+- **The NPU code can't be built on the phone.** Qualcomm's Hexagon SDK only runs on x86-64 Linux. `.github/workflows/llama-npu.yml` builds llama.cpp with the Hexagon, OpenCL and CPU backends in GitHub Actions, using llama.cpp's own `snapdragon-toolchain` image. A run takes about 11 minutes and is free for public repos. `npu install-build` downloads the result and copies it over.
+
+### Setup
+
+```sh
+bash install.sh --npu-only            # links npu into $PREFIX/bin; installs android-tools and gh
+gh workflow run llama-npu.yml         # once: build llama.cpp for the NPU (needs `gh auth refresh -s workflow`)
+```
+
+Then turn on **Settings > Developer options > Wireless debugging**. Unfold the Fold, or use split screen, so the pairing code stays visible:
+
+```sh
+npu pair 37115 482913                 # once: port + code from "Pair device with pairing code"
+npu connect 45635                     # port from the main Wireless debugging screen (changes on reboot)
+npu install-build                     # fetch the latest successful build and copy it to the phone
+npu pull ibm-granite/granite-4.2-8b-GGUF granite-4.2-8b-Q4_0.gguf
+npu start granite                     # or: npu start  (last-used model)
+```
+
+### Using it
+
+| | |
+|---|---|
+| `npu chat` | open llama.cpp's chat page in the browser |
+| `npu codex [args]` | Codex with the local model (Responses API, custom provider, only for that run) |
+| `npu claude [args]` | Claude Code with the local model (`ANTHROPIC_BASE_URL` set only for that run; your normal `claude` is unchanged) |
+| `eval "$(npu env)"` | `OPENAI_BASE_URL`/`OPENAI_API_KEY` for pi, aider, opencode and other tools |
+| `npu status` / `npu log` / `npu stop` | check, follow the log, stop |
+| `npu models` / `npu bench [model]` | list models, NPU vs CPU benchmark |
+
+After a reboot, Wireless debugging is off and the server is gone. Turn it back on and run `npu connect NEWPORT && npu start`.
+
+### Measured speeds (Galaxy Z Fold 8)
+
+| Model (Q4_0) | Where | Prompt reading | Writing |
+|---|---|---|---|
+| Llama 3.2 1B | NPU | 13,111 tok/s | 74.8 tok/s |
+| Llama 3.2 1B | CPU, 8 threads | 480 tok/s | 22.9 tok/s (±15, throttles) |
+| Granite 4.2 8B | NPU, 1 session | 1,623 tok/s | 10.3 tok/s |
+| Granite 4.2 8B | NPU, 2 sessions | 1,596 tok/s | 11.9 tok/s |
+
+Prompt reading is about 27× faster on the NPU, which matters most for coding agents because they resend big prompts every turn. Writing speed is limited by memory bandwidth, so the gain there is smaller, but the NPU holds its speed while the CPU throttles.
+
+### Limits and safety
+
+- **RAM.** The phone can hard-reboot if it runs out. It happened once in testing, with the 8B model, a 32K context and about 1.5 GB free. `npu start` refuses unless free RAM covers the model, the context and 1.5 GB of headroom. Close apps first, or override with `--ctx N` or `--force`.
+- **Context.** Claude Code's and Codex's built-in prompts are 9-13K tokens, so `npu` defaults to `--ctx 32768`.
+- **Model size per NPU session is about 3.5 GB.** `npu` splits bigger models across sessions automatically (`GGML_HEXAGON_DEVICES`, `--device HTP0,HTP1`).
+- **Quant types.** Use **Q4_0** (or Q8_0 / MXFP4). Other types may fall back to the CPU.
+- **Quality.** 1B models can't drive Claude Code or Codex; they loop. Use 8B or larger for agent work, and expect much weaker results than cloud Claude/GPT. Small edits, explanations and scripts work. Big multi-step tasks don't.
+- **Battery optimization.** Turn it off for Termux, or Android may kill adb during long runs.
+
 ## Why a script is needed
 
 | | How it ships upstream (Dec 2026) | Problem on Termux | What this script does |
@@ -98,4 +159,5 @@ If the native route ever breaks after an upstream release, `pkg install proot-di
 - [anthropics/claude-code#50270](https://github.com/anthropics/claude-code/issues/50270): native binary breaks Termux (2.1.113+)
 - [termux-packages: packages/codex](https://github.com/termux/termux-packages/tree/master/packages/codex): how Termux builds Codex
 - [openai/codex#11809](https://github.com/openai/codex/issues/11809): musl Codex build fails on Termux
+- [llama.cpp Snapdragon/Hexagon backend docs](https://github.com/ggml-org/llama.cpp/tree/master/docs/backend/snapdragon): build toolchain and `GGML_HEXAGON_*` settings
 - [ferrumclaudepilgrim/claude-code-android](https://github.com/ferrumclaudepilgrim/claude-code-android): glibc-runner + patchelf approach this script follows
