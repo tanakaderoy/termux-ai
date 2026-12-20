@@ -23,6 +23,7 @@ NPU_MODELS_DIR="${NPU_MODELS_DIR:-$HOME/models}"
 NPU_MIN_FREE_MB="${NPU_MIN_FREE_MB:-1536}"   # RAM to leave free on top of the model
 NPU_SESSION_MB="${NPU_SESSION_MB:-3072}"     # model MB per NPU session (limit ~3.5 GB)
 NPU_BUILD_REPO="${NPU_BUILD_REPO:-}"         # owner/repo whose Actions built llama.cpp
+NPU_TCP_PORT="${NPU_TCP_PORT:-5555}"         # fixed adb port set by `npu offline`
 
 REMOTE=/data/local/tmp/llama.cpp
 REMOTE_GGUF=/data/local/tmp/gguf
@@ -42,6 +43,9 @@ npu: local LLMs on the Snapdragon Hexagon NPU, through Wireless debugging
   npu connect PORT        connect to this phone's Wireless debugging (port from
                           Settings > Developer options > Wireless debugging)
   npu pair PORT CODE      first time only: pair using "Pair device with pairing code"
+  npu offline             while connected: also open adb on 127.0.0.1:$NPU_TCP_PORT, so npu keeps
+                          working with Wi-Fi off / airplane mode until the next reboot
+  npu offline off         undo that (adb back to Wireless debugging only)
   npu start [MODEL]       start the server on the NPU (MODEL: file name or part of it)
         --ctx N           context size (default $NPU_CTX)
         --force           skip the free-RAM check
@@ -81,8 +85,14 @@ ensure_adb() {
   # Fall back to any device adb already knows about.
   local s; s=$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device"{print $1; exit}')
   if [ -n "$s" ]; then NPU_SERIAL=$s; save_conf NPU_SERIAL "$s"; return 0; fi
-  die "not connected. Turn on Wireless debugging, then run: npu connect PORT
-     (PORT is under 'IP address & Port' on the Wireless debugging screen; it changes after a reboot)"
+  # Fixed port from `npu offline` (works without Wi-Fi until reboot).
+  s="127.0.0.1:$NPU_TCP_PORT"
+  if [ "$NPU_SERIAL" != "$s" ] && adb connect "$s" 2>/dev/null | grep -q 'connected'; then
+    NPU_SERIAL=$s; save_conf NPU_SERIAL "$s"; return 0
+  fi
+  die "not connected. Turn on Wireless debugging (needs any Wi-Fi network, internet not required),
+     then run: npu connect PORT   (PORT is under 'IP address & Port'; it changes after a reboot)
+     Tip: run 'npu offline' while connected so npu keeps working without Wi-Fi until the next reboot."
 }
 
 ash() { adb -s "$NPU_SERIAL" shell "$@"; }
@@ -101,6 +111,39 @@ cmd_connect() {
   NPU_SERIAL=$s; save_conf NPU_SERIAL "$s"
   ok "connected to $s"
   ash "test -x $REMOTE/bin/llama-server" || warn "llama.cpp NPU build isn't on the phone yet. Run: npu install-build"
+}
+
+# adbd normally only listens through Wireless debugging, which Android turns off
+# without Wi-Fi. `adb tcpip` makes adbd also listen on a fixed TCP port on every
+# interface, loopback included, so 127.0.0.1:PORT keeps working with Wi-Fi off.
+# It lasts until reboot (and Android may drop it if Wireless debugging is toggled).
+cmd_offline() {
+  need adb android-tools
+  local s="127.0.0.1:$NPU_TCP_PORT" i
+  if [ "${1:-}" = off ]; then
+    ensure_adb
+    adb -s "$NPU_SERIAL" usb >/dev/null 2>&1 || true
+    adb disconnect "$s" >/dev/null 2>&1 || true
+    grep -q "^NPU_SERIAL=$s" "$CONF" 2>/dev/null && save_conf NPU_SERIAL ""
+    ok "adb is back to Wireless debugging only. Reconnect with: npu connect PORT"
+    return 0
+  fi
+  if adb connect "$s" 2>/dev/null | grep -q 'connected'; then
+    NPU_SERIAL=$s; save_conf NPU_SERIAL "$s"
+    ok "already set up: adb on $s (works without Wi-Fi until reboot)"; return 0
+  fi
+  connected || die "connect over Wireless debugging first (npu connect PORT), then run npu offline"
+  info "switching adbd to also listen on port $NPU_TCP_PORT"
+  adb -s "$NPU_SERIAL" tcpip "$NPU_TCP_PORT" || die "adb tcpip failed"
+  # adbd restarts; the old connection drops.
+  for i in $(seq 1 15); do
+    sleep 1
+    adb connect "$s" 2>/dev/null | grep -q 'connected' && adb -s "$s" get-state >/dev/null 2>&1 && break
+  done
+  adb -s "$s" get-state >/dev/null 2>&1 || die "adbd didn't come back on $s. Reconnect with: npu connect PORT"
+  NPU_SERIAL=$s; save_conf NPU_SERIAL "$s"
+  ok "adb now on $s: npu works with Wi-Fi off / airplane mode until the next reboot"
+  echo "     (if you turn Wireless debugging off by hand, Android may close it; check with: npu status)"
 }
 
 # ---------------------------------------------------------------- models --
@@ -323,6 +366,7 @@ sub=${1:-help}; [ $# -gt 0 ] && shift
 case "$sub" in
   connect) cmd_connect "$@" ;;
   pair) cmd_pair "$@" ;;
+  offline) cmd_offline "$@" ;;
   start) cmd_start "$@" ;;
   stop) cmd_stop ;;
   restart) cmd_stop; cmd_start "$@" ;;

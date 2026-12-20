@@ -91,6 +91,16 @@ npu start granite                     # or: npu start  (last-used model)
 
 After a reboot, Wireless debugging is off and the server is gone. Turn it back on and run `npu connect NEWPORT && npu start`.
 
+### Offline / airplane mode
+
+Android only allows Wireless debugging while the phone is on a Wi-Fi network (no internet needed). To keep using the NPU after you leave Wi-Fi, run this once while connected:
+
+```sh
+npu offline        # runs `adb tcpip 5555` and saves 127.0.0.1:5555 as the address
+```
+
+adbd then also listens on port 5555 on every interface, loopback included, so `npu start`, `npu codex` and the rest keep working with Wi-Fi off or in airplane mode. **This lasts until the next reboot.** Android may also close it if you turn Wireless debugging off by hand. `npu offline off` undoes it. Not yet confirmed on the Fold 8; check with `npu status` after turning Wi-Fi off.
+
 ### Measured speeds (Galaxy Z Fold 8)
 
 | Model (Q4_0) | Where | Prompt reading | Writing |
