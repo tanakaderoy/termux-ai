@@ -250,6 +250,43 @@ print(sum(h * (kl + vl) * 2 for h in per_layer))
 PY
 }
 
+# Qwen-family chat templates refuse a system message anywhere but first, but
+# Codex and Claude Code send several (instructions, then developer/context
+# messages), and the server answers 500. Print a patched template that renders
+# later system messages in place, or nothing if the model doesn't need it.
+patched_chat_template() {  # $1 = path to a GGUF file (or its first ~50 MB)
+  command -v python >/dev/null || return 0
+  python -I - "$1" <<'PY' 2>/dev/null || true
+import re, struct, sys
+T = {0:'<B',1:'<b',2:'<H',3:'<h',4:'<I',5:'<i',6:'<f',7:'<?',10:'<Q',11:'<q',12:'<d'}
+def rd(f, fmt): return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+def rs(f): return f.read(rd(f, '<Q')).decode('utf-8', 'replace')
+def rv(f, t):
+    if t in T: return rd(f, T[t])
+    if t == 8: return rs(f)
+    if t == 9:
+        et = rd(f, '<I'); n = rd(f, '<Q'); return [rv(f, et) for _ in range(n)]
+    raise ValueError(t)
+with open(sys.argv[1], 'rb') as f:
+    if f.read(4) != b'GGUF': sys.exit()
+    rd(f, '<I'); rd(f, '<Q'); n = rd(f, '<Q')
+    for _ in range(n):
+        k = rs(f); v = rv(f, rd(f, '<I'))
+        if k == 'tokenizer.chat_template': break
+    else: sys.exit()
+pat = r"\{\{-?\s*raise_exception\(['\"]System message must be at the beginning\.?['\"]\)\s*-?\}\}"
+if not re.search(pat, v): sys.exit()
+sys.stdout.write(re.sub(pat, lambda m: "{{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}", v))
+PY
+}
+
+model_header() {  # $1 = model file name -> path to the file or a temp copy of its header
+  if [ -f "$NPU_MODELS_DIR/$1" ]; then echo "$NPU_MODELS_DIR/$1"; return; fi
+  local tmp; tmp=$(mktemp "${TMPDIR:-$PREFIX/tmp}/npu-head.XXXXXX")
+  adb -s "$NPU_SERIAL" exec-out "head -c 60000000 $REMOTE_GGUF/$1" > "$tmp" 2>/dev/null
+  echo "$tmp"
+}
+
 model_kv_bpt() {  # $1 = model file name -> bytes/token at f16, or nothing
   if [ -f "$NPU_MODELS_DIR/$1" ]; then kv_bytes_per_token "$NPU_MODELS_DIR/$1"; return; fi
   local tmp; tmp=$(mktemp "${TMPDIR:-$PREFIX/tmp}/npu-head.XXXXXX")
@@ -300,12 +337,21 @@ cmd_start() {
   fi
   [ "$kv" = q8_0 ] && kvargs="-ctk q8_0 -ctv q8_0 -fa on"
 
+  local hdr tpl tplargs=""
+  hdr=$(model_header "$f"); tpl=$(patched_chat_template "$hdr")
+  case "$hdr" in "$NPU_MODELS_DIR"/*) ;; *) rm -f "$hdr" ;; esac
+  if [ -n "$tpl" ]; then
+    printf '%s' "$tpl" | ash "mkdir -p $REMOTE_GGUF/templates && cat > $REMOTE_GGUF/templates/${f%.gguf}.jinja" \
+      && tplargs="--chat-template-file $REMOTE_GGUF/templates/${f%.gguf}.jinja" \
+      && info "using a patched chat template (allows the extra system messages Codex/Claude send)"
+  fi
+
   ndev=$(( (size_mb + NPU_SESSION_MB - 1) / NPU_SESSION_MB )); [ "$ndev" -ge 1 ] || ndev=1
   devs=HTP0; for ((i=1; i<ndev; i++)); do devs="$devs,HTP$i"; done
   alias=${f%.gguf}
   info "starting $f ($(human_mb "$size_b"), $ndev NPU session(s), context $ctx)"
   # -n plus nohup ... & lets `adb shell` return at once while the server keeps running.
-  ash -n "cd $REMOTE; export LD_LIBRARY_PATH=$REMOTE/lib GGML_HEXAGON_DEVICES=$ndev; nohup ./bin/llama-server -m $REMOTE_GGUF/$f --alias $alias --device $devs -ngl 99 -c $ctx $kvargs --jinja --host 127.0.0.1 --port $NPU_PORT >$REMOTE_LOG 2>&1 </dev/null &"
+  ash -n "cd $REMOTE; export LD_LIBRARY_PATH=$REMOTE/lib GGML_HEXAGON_DEVICES=$ndev; nohup ./bin/llama-server -m $REMOTE_GGUF/$f --alias $alias --device $devs -ngl 99 -c $ctx $kvargs $tplargs --jinja --host 127.0.0.1 --port $NPU_PORT >$REMOTE_LOG 2>&1 </dev/null &"
 
   for i in $(seq 1 180); do
     healthy && break

@@ -109,6 +109,9 @@ adbd then also listens on port 5555 on every interface, loopback included, so `n
 | Llama 3.2 1B | CPU, 8 threads | 480 tok/s | 22.9 tok/s (±15, throttles) |
 | Granite 4.2 8B | NPU, 1 session | 1,623 tok/s | 10.3 tok/s |
 | Granite 4.2 8B | NPU, 2 sessions | 1,596 tok/s | 11.9 tok/s |
+| **Qwen3.5 4B** | NPU, 16K context | 230 tok/s (short prompt) | **22 tok/s** |
+
+With Qwen3.5 4B on the NPU, fully offline, a small task ("create sum.py that prints the sum of 1 to 100, run it, report the output") worked end to end in both agents: `npu codex` in 24 s (7.1K tokens) and `npu claude` in 36 s. The server used about 2.3 GB of RAM, leaving about 1-1.5 GB free.
 
 Prompt reading is about 27× faster on the NPU, which matters most for coding agents because they resend big prompts every turn. Writing speed is limited by memory bandwidth, so the gain there is smaller, but the NPU holds its speed while the CPU throttles.
 
@@ -127,6 +130,8 @@ Prompt reading is about 27× faster on the NPU, which matters most for coding ag
 - **What fits on a 12 GB phone:** 3-4B models in Q4_0 (about 2-2.6 GB), such as `unsloth/Qwen3.5-4B-GGUF` `Qwen3.5-4B-Q4_0.gguf`. Granite 4.2 8B runs (11.5 tok/s) but leaves about 0.8 GB free and overheated the phone. The 32K-context attempt rebooted it.
 - **Context.** Claude Code's and Codex's built-in prompts are 9-13K tokens, so `npu` defaults to `--ctx 32768`. Use 16384 if memory is short.
 - **Model size per NPU session is about 3.5 GB.** `npu` splits bigger models across sessions automatically (`GGML_HEXAGON_DEVICES`, `--device HTP0,HTP1`).
+- **Chat templates.** Qwen-family templates refuse a system message anywhere but first ("System message must be at the beginning"), but Codex and Claude Code send several, so the server returns 500 and Codex shows "Reconnecting... / high demand". `npu start` detects this rule in the model's template and serves a patched copy (`--chat-template-file`) that keeps the later system messages in place.
+- **Thinking.** Qwen3.5 thinks before answering by default. For quick API calls, send `"chat_template_kwargs": {"enable_thinking": false}`, or a short `max_tokens` can run out before any answer appears.
 - **Quant types.** Use **Q4_0** (or Q8_0 / MXFP4). Other types may fall back to the CPU.
 - **Quality.** Local models are much weaker than cloud Claude/GPT. 1B models can't drive Claude Code or Codex; they loop. The 3-4B models that fit a 12 GB phone are good for chat, explaining code, short scripts and small edits, but unreliable as agents for multi-step tasks. For those, use the cloud models.
 - **Battery optimization.** Turn it off for Termux, or Android may kill adb during long runs.
