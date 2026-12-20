@@ -1,0 +1,71 @@
+# Builds llama.cpp with the Hexagon NPU backend (Snapdragon 8 Elite Gen 5 = Hexagon v81)
+# for Android arm64. Qualcomm's Hexagon SDK only runs on x86-64 Linux, so this can't be
+# built on the phone; the phone downloads the result with:
+#   gh run download --repo <owner>/termux-ai --name llama-cpp-npu-android
+#
+# Uses llama.cpp's own toolchain image (Android NDK + Hexagon SDK), per
+# docs/backend/snapdragon/README.md in ggml-org/llama.cpp.
+
+name: llama.cpp NPU build
+
+on:
+  workflow_dispatch:
+    inputs:
+      llama_ref:
+        description: "llama.cpp git ref (branch, tag like b7600, or commit)"
+        default: master
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      TOOLCHAIN_IMAGE: ghcr.io/snapdragon-toolchain/arm64-android:v0.8
+    steps:
+      - name: Check out llama.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ inputs.llama_ref }}
+          path: llama.cpp
+
+      - name: Pull toolchain image
+        run: docker pull --platform linux/amd64 "$TOOLCHAIN_IMAGE"
+
+      - name: Build (Hexagon + OpenCL + CPU backends)
+        working-directory: llama.cpp
+        run: |
+          docker run --rm --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" -e HOME=/tmp \
+            --volume "$PWD:/workspace" --workdir /workspace \
+            "$TOOLCHAIN_IMAGE" bash -euxc '
+              cp docs/backend/snapdragon/CMakeUserPresets.json .
+              cmake --preset arm64-android-snapdragon-release -B build-snapdragon
+              cmake --build build-snapdragon -j "$(nproc)"
+              cmake --install build-snapdragon --prefix pkg-android/llama.cpp
+            '
+
+      - name: Check the v81 NPU library and server were built
+        working-directory: llama.cpp/pkg-android/llama.cpp
+        run: |
+          ls -la bin lib
+          test -f lib/libggml-htp-v81.so
+          test -f bin/llama-server
+          test -f bin/llama-cli
+          git -C ../.. rev-parse HEAD > LLAMA_CPP_COMMIT
+          cat LLAMA_CPP_COMMIT
+
+      - name: Package
+        working-directory: llama.cpp/pkg-android
+        run: tar -czf "$GITHUB_WORKSPACE/llama-cpp-npu-android.tar.gz" llama.cpp
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-cpp-npu-android
+          path: llama-cpp-npu-android.tar.gz
+          retention-days: 30
