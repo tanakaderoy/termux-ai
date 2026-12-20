@@ -20,7 +20,9 @@ NPU_PORT="${NPU_PORT:-8080}"
 NPU_CTX="${NPU_CTX:-32768}"         # Claude Code and Codex send 9-13K-token prompts
 NPU_MODEL="${NPU_MODEL:-}"                   # default model file name
 NPU_MODELS_DIR="${NPU_MODELS_DIR:-$HOME/models}"
-NPU_MIN_FREE_MB="${NPU_MIN_FREE_MB:-1024}"   # RAM to leave free on top of model + context
+NPU_MIN_FREE_MB="${NPU_MIN_FREE_MB:-768}"    # RAM to leave free on top of model + context (the
+                                             # estimate runs ~300 MB high; Qwen3.5 4B left 1+ GB free)
+NPU_MIN_CTX="${NPU_MIN_CTX:-16384}"          # smallest context to auto-shrink to (agents need ~13K)
 NPU_KV="${NPU_KV:-q8_0}"                     # context (KV cache) type: q8_0 (about half of f16) or f16
 NPU_SESSION_MB="${NPU_SESSION_MB:-3072}"     # model MB per NPU session (limit ~3.5 GB)
 NPU_BUILD_REPO="${NPU_BUILD_REPO:-}"         # owner/repo whose Actions built llama.cpp
@@ -295,11 +297,11 @@ model_kv_bpt() {  # $1 = model file name -> bytes/token at f16, or nothing
 }
 
 cmd_start() {
-  local want="" ctx=$NPU_CTX force=0 kv=$NPU_KV
+  local want="" ctx=$NPU_CTX force=0 kv=$NPU_KV ctx_set=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --ctx) shift; ctx=${1:?}; ;;
-      --ctx=*) ctx=${1#*=} ;;
+      --ctx) shift; ctx=${1:?}; ctx_set=1 ;;
+      --ctx=*) ctx=${1#*=}; ctx_set=1 ;;
       --force) force=1 ;;
       --kv) shift; kv=${1:?} ;;
       --kv=*) kv=${1#*=} ;;
@@ -322,14 +324,20 @@ cmd_start() {
 
   # A phone that runs out of RAM can reboot outright. Check first, using the
   # model's real KV-cache size (q8_0 is 34/64 of f16).
-  bpt=$(model_kv_bpt "$f")
-  if [ -n "$bpt" ]; then
-    kv_mb=$(( bpt * ctx / 1048576 )); [ "$kv" = q8_0 ] && kv_mb=$(( kv_mb * 34 / 64 ))
-    kv_note="context $kv_mb MB"
-  else
-    kv_mb=$(( ctx / 8 )); kv_note="context ~$kv_mb MB (guessed; install python for an exact figure)"
-  fi
-  need_mb=$(( size_mb + kv_mb + compute_mb + NPU_MIN_FREE_MB )); have_mb=$(free_mb)
+  bpt=$(model_kv_bpt "$f"); have_mb=$(free_mb)
+  while :; do
+    if [ -n "$bpt" ]; then
+      kv_mb=$(( bpt * ctx / 1048576 )); [ "$kv" = q8_0 ] && kv_mb=$(( kv_mb * 34 / 64 ))
+      kv_note="context $kv_mb MB"
+    else
+      kv_mb=$(( ctx / 8 )); kv_note="context ~$kv_mb MB (guessed; install python for an exact figure)"
+    fi
+    need_mb=$(( size_mb + kv_mb + compute_mb + NPU_MIN_FREE_MB ))
+    # No --ctx given: halve the context until it fits, down to NPU_MIN_CTX.
+    [ "$ctx_set" = 0 ] && [ "$force" = 0 ] && [ "$have_mb" -lt "$need_mb" ] && [ $(( ctx / 2 )) -ge "$NPU_MIN_CTX" ] || break
+    ctx=$(( ctx / 2 ))
+  done
+  [ "$ctx" -lt "$NPU_CTX" ] && [ "$ctx_set" = 0 ] && info "not enough RAM for a $NPU_CTX context; using $ctx"
   info "memory: model $size_mb MB + $kv_note ($kv, $ctx tokens) + work ${compute_mb} MB + headroom ${NPU_MIN_FREE_MB} MB = $need_mb MB; free: $have_mb MB"
   if [ "$force" = 0 ] && [ "$have_mb" -lt "$need_mb" ]; then
     die "not enough free RAM ($have_mb MB < $need_mb MB).

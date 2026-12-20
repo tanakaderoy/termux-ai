@@ -117,7 +117,7 @@ Prompt reading is about 27× faster on the NPU, which matters most for coding ag
 
 ### Limits and safety
 
-- **RAM.** The phone can hard-reboot, or overheat and kill Termux, if it runs out. On a 12 GB Fold 8, only about 4 GB is free even with every app closed, because Android and One UI keep the rest. Before starting, `npu start` reads the model's layer layout from the GGUF file and adds up the model, its context memory (KV cache), about 400 MB of working memory, and 1 GB of headroom. It refuses if that's more than is free. `--ctx N`, `--kv f16` and `--force` change this.
+- **RAM.** The phone can hard-reboot, or overheat and kill Termux, if it runs out. On a 12 GB Fold 8, only about 4 GB is free even with every app closed, because Android and One UI keep the rest. Before starting, `npu start` reads the model's layer layout from the GGUF file and adds up the model, its context memory (KV cache), about 400 MB of working memory, and 768 MB of headroom (the estimate runs about 300 MB high). If you didn't pass `--ctx`, it halves the context until it fits, down to 16K (`NPU_MIN_CTX`). Otherwise it refuses. `--ctx N`, `--kv f16`, `--force` and `NPU_MIN_FREE_MB` in `~/.config/termux-ai/npu.env` change this.
 - **Context memory depends on the model, not just its size.** Only layers with full attention keep a KV cache. Hybrid models like Qwen3.5 have full attention in 1 layer out of 4, so they need far less:
 
   | Model | Attention layers | KV per token (f16) | 32K context, q8_0 |
