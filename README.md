@@ -91,6 +91,8 @@ npu start qwen                        # or: npu start  (last-used model)
 
 After a reboot, Wireless debugging is off and the server is gone. Turn it back on and run `npu connect NEWPORT && npu start`.
 
+Next steps toward a faster, single-model NPU engine (and 35B-A3B MoE models in about 4 GB of RAM) are planned in [docs/custom-engine-plan.md](docs/custom-engine-plan.md).
+
 ### Offline / airplane mode
 
 Android only allows Wireless debugging while the phone is on a Wi-Fi network (no internet needed). To keep using the NPU after you leave Wi-Fi, run this once while connected:
