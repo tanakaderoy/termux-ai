@@ -325,6 +325,13 @@ cmd_start() {
   # A phone that runs out of RAM can reboot outright. Check first, using the
   # model's real KV-cache size (q8_0 is 34/64 of f16).
   bpt=$(model_kv_bpt "$f"); have_mb=$(free_mb)
+  # Short on RAM: ask Android to close cached background apps (like swiping
+  # them away; the app in front, Termux, is kept). Often frees 1 GB or more.
+  local want_mb=$(( size_mb + ( bpt ? bpt * ctx / 1048576 : ctx / 8 ) + compute_mb + NPU_MIN_FREE_MB ))
+  if [ "$force" = 0 ] && [ "$have_mb" -lt "$want_mb" ]; then
+    info "free RAM $have_mb MB; closing background apps to make room"
+    ash "am kill-all" >/dev/null 2>&1; sleep 3; have_mb=$(free_mb)
+  fi
   while :; do
     if [ -n "$bpt" ]; then
       kv_mb=$(( bpt * ctx / 1048576 )); [ "$kv" = q8_0 ] && kv_mb=$(( kv_mb * 34 / 64 ))
@@ -339,7 +346,11 @@ cmd_start() {
   done
   [ "$ctx" -lt "$NPU_CTX" ] && [ "$ctx_set" = 0 ] && info "not enough RAM for a $NPU_CTX context; using $ctx"
   info "memory: model $size_mb MB + $kv_note ($kv, $ctx tokens) + work ${compute_mb} MB + headroom ${NPU_MIN_FREE_MB} MB = $need_mb MB; free: $have_mb MB"
-  if [ "$force" = 0 ] && [ "$have_mb" -lt "$need_mb" ]; then
+  if [ "$force" = 0 ] && [ "$have_mb" -lt "$need_mb" ] && [ "$have_mb" -ge $(( need_mb - NPU_MIN_FREE_MB / 2 )) ]; then
+    # The model and context fit; only part of the headroom is missing. Android
+    # frees more by itself (swap, closing apps), so go ahead with a warning.
+    warn "free RAM is $(( need_mb - have_mb )) MB under the target; starting anyway (the model and context fit)"
+  elif [ "$force" = 0 ] && [ "$have_mb" -lt "$need_mb" ]; then
     die "not enough free RAM ($have_mb MB < $need_mb MB).
      Close other apps (Recents > Close all), use a smaller model or a smaller --ctx, or pass --force."
   fi
